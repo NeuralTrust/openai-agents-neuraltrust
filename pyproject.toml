@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openai-agents-neuraltrust"
+dynamic = ["version"]
+description = "NeuralTrust TrustGuard guardrails and TrustGate LLM/MCP helpers for OpenAI Agents SDK"
+license = { text = "MIT" }
+readme = "README.md"
+authors = [{ name = "NeuralTrust", email = "support@neuraltrust.ai" }]
+requires-python = ">=3.11,<4.0"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = [
+    "openai-agents>=0.20,<1.0",
+    "trustguard-sdk>=0.1.5,<1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/NeuralTrust/openai-agents-neuraltrust"
+Repository = "https://github.com/NeuralTrust/openai-agents-neuraltrust"
+Issues = "https://github.com/NeuralTrust/openai-agents-neuraltrust/issues"
+Documentation = "https://docs.neuraltrust.ai/integrations/openai-agents-sdk"
+
+[dependency-groups]
+test = [
+    "pytest>=8.0,<10.0",
+    "pytest-asyncio>=0.24,<2.0",
+]
+lint = [
+    "ruff>=0.9,<1.0",
+]
+
+[tool.hatch.version]
+path = "src/openai_agents_neuraltrust/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openai_agents_neuraltrust"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 90
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"examples/**" = ["T201"]
