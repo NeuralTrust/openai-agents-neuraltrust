@@ -64,6 +64,16 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+### What the input hooks evaluate
+
+`trustguard_input_guardrail` and `trustguard_model_input_filter` send TrustGuard the whole
+input: every user and assistant message, tool calls, and tool results. Other item types,
+such as file search results, are sent too, but only data masking reads them. A `transform`
+verdict is applied to every part it changes. If it cannot be applied, the filter raises
+`TrustGuardBlockedError` (unless `fail_open=True`).
+
+Agent `instructions` and the contents of inline images, audio and files are not evaluated.
+
 ## Quick start: TrustGate (LLM + MCP)
 
 ```python

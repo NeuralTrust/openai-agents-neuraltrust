@@ -170,24 +170,83 @@ def _extract_content_text(content: Any) -> str:
     return _stringify_value(content)
 
 
-def _extract_input_text(input_data: str | list[TResponseInputItem]) -> str:
+# Encoded or opaque values that text detectors cannot read. They are left out of the
+# evaluated payload and always kept as they are in the model input.
+_OPAQUE_KEYS = frozenset({"encrypted_content", "file_data", "input_audio"})
+# Item fields that link items together. A transform never rewrites them.
+_STRUCTURAL_KEYS = frozenset({"type", "role", "id", "call_id", "name", "status"})
+# Tool results that TrustGuard only reads as such under the ``function_call_output`` type.
+_TOOL_RESULT_TYPES = frozenset(
+    {
+        "apply_patch_call_output",
+        "custom_tool_call_output",
+        "local_shell_call_output",
+        "mcp_call",
+        "shell_call_output",
+    }
+)
+
+
+def _is_opaque(owner: dict[str, Any], key: str) -> bool:
+    if key in _OPAQUE_KEYS:
+        return True
+    if key == "image_url":
+        return str(owner[key]).lower().startswith("data:")
+    return key == "result" and owner.get("type") == "image_generation_call"
+
+
+def _evaluable(value: Any) -> Any:
+    """Return ``value`` as JSON data without the parts that carry no readable text."""
+    if isinstance(value, dict):
+        return {k: _evaluable(v) for k, v in value.items() if not _is_opaque(value, k)}
+    if isinstance(value, list):
+        return [_evaluable(v) for v in value]
+    if value is None or isinstance(value, str | int | float):
+        return value
+    return _stringify_value(value)
+
+
+def _evaluable_item(item: Any) -> Any:
+    sent = _evaluable(item)
+    if isinstance(sent, dict) and sent.get("type") in _TOOL_RESULT_TYPES:
+        sent["type"] = "function_call_output"
+    return sent
+
+
+def _is_plain_user_text(items: list[TResponseInputItem]) -> bool:
+    return (
+        len(items) == 1
+        and isinstance(items[0], dict)
+        and items[0].get("role") == "user"
+        and isinstance(items[0].get("content"), str)
+    )
+
+
+def _build_input_payload(
+    input_data: str | list[TResponseInputItem], protocol: str
+) -> dict[str, Any]:
+    """Build the TrustGuard payload for everything the model is about to read.
+
+    A single user text is sent as ``{"input": "<text>"}``. Anything else is sent as
+    the list of Responses API items, so detectors see each role and tool result.
+    """
     if isinstance(input_data, str):
-        return input_data
-    user_texts: list[str] = []
-    all_texts: list[str] = []
-    for item in input_data:
-        if not isinstance(item, dict):
-            all_texts.append(_stringify_value(item))
-            continue
-        text = _extract_content_text(item.get("content"))
-        if not text:
-            continue
-        all_texts.append(text)
-        if item.get("role") == "user":
-            user_texts.append(text)
-    if user_texts:
-        return user_texts[-1]
-    return "\n".join(all_texts)
+        return {"input": input_data}
+    if _is_plain_user_text(input_data):
+        return {"input": input_data[0]["content"]}  # type: ignore[typeddict-item]
+    if protocol == "all":  # This protocol only accepts a string.
+        return {"input": _join_input_text(input_data)}
+    return {"input": [_evaluable_item(item) for item in input_data]}
+
+
+def _join_input_text(items: list[TResponseInputItem]) -> str:
+    texts = [
+        _extract_content_text(item.get("content"))
+        if isinstance(item, dict) and "role" in item
+        else _stringify_value(_evaluable(item))
+        for item in items
+    ]
+    return "\n".join(text for text in texts if text)
 
 
 def _stringify_value(value: Any) -> str:
@@ -306,35 +365,61 @@ async def _evaluate_verdict_decision(
     return "allow", _verdict_info(verdict, stage=stage, action_taken="allow")
 
 
+def _merge_transformed(original: Any, sent: Any, transformed: Any) -> Any:
+    """Copy the strings TrustGuard changed onto ``original``, which is not mutated.
+
+    Raises ValueError if ``transformed`` does not have the same shape as ``sent``.
+    """
+    if transformed == sent:
+        return original
+    if isinstance(original, str) and isinstance(transformed, str):
+        return transformed
+    if (
+        isinstance(original, dict)
+        and isinstance(transformed, dict)
+        and transformed.keys() == sent.keys()
+    ):
+        changed = {
+            key: _merge_transformed(original[key], sent[key], transformed[key])
+            for key in sent
+        }
+        return {**original, **changed}
+    if (
+        isinstance(original, list)
+        and isinstance(transformed, list)
+        and len(transformed) == len(sent)
+    ):
+        return [
+            _merge_transformed(*values)
+            for values in zip(original, sent, transformed, strict=True)
+        ]
+    raise ValueError("TrustGuard returned a transform that does not match the input.")
+
+
 def _apply_transformed_input(
     items: list[TResponseInputItem],
+    payload: dict[str, Any],
     transformed_payload: dict[str, Any],
 ) -> list[TResponseInputItem]:
-    updated = copy.deepcopy(items)
-    new_text = _extract_transformed_text(transformed_payload)
-    if new_text is None:
-        return updated
+    """Return a copy of ``items`` with the transform applied to every part of it.
 
-    for idx in range(len(updated) - 1, -1, -1):
-        item = updated[idx]
-        if not isinstance(item, dict):
-            continue
-        if item.get("role") == "user" and "content" in item:
-            content = item["content"]
-            if isinstance(content, str):
-                item["content"] = new_text
-                return updated
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and "text" in part:
-                        part["text"] = new_text
-                        return updated
-                item["content"] = new_text
-                return updated
-
-    if updated and isinstance(updated[-1], dict) and "content" in updated[-1]:
-        updated[-1]["content"] = new_text
-    return updated
+    ``payload`` is what was sent to TrustGuard for ``items``. Raises ValueError if the
+    transform cannot be mapped, so the original content is never sent by mistake.
+    """
+    sent = payload["input"]
+    transformed = transformed_payload.get("input")
+    if isinstance(sent, list):
+        if isinstance(transformed, list):
+            transformed = [
+                {**new, **{k: old[k] for k in _STRUCTURAL_KEYS & old.keys()}}
+                if isinstance(old, dict) and isinstance(new, dict)
+                else new
+                for old, new in zip(sent, transformed, strict=False)
+            ] + transformed[len(sent) :]
+        return _merge_transformed(items, sent, transformed)
+    if not isinstance(transformed, str) or not _is_plain_user_text(items):
+        raise ValueError("TrustGuard returned a transform that does not match the input.")
+    return [{**items[0], "content": transformed}]  # type: ignore[list-item,typeddict-item]
 
 
 def trustguard_input_guardrail(
@@ -354,11 +439,11 @@ def trustguard_input_guardrail(
         agent: Agent[Any],
         input_data: str | list[TResponseInputItem],
     ) -> GuardrailFunctionOutput:
-        text = _extract_input_text(input_data)
+        payload = _build_input_payload(input_data, config.protocol)
         meta = {"stage": "input", "agent": getattr(agent, "name", "")}
         try:
             verdict = await config.get_client().guard(
-                {"input": text},
+                payload,
                 direction="input",
                 protocol=config.protocol,
                 session_id=_resolve_value(config.session_id, ctx),
@@ -690,14 +775,14 @@ def trustguard_model_input_filter(config: TrustGuardConfig) -> CallModelInputFil
 
     async def _filter(call_data: CallModelData[Any]) -> ModelInputData:
         model_data = call_data.model_data
-        text = _extract_input_text(model_data.input)
+        payload = _build_input_payload(model_data.input, config.protocol)
         meta = {
             "stage": "model_input_filter",
             "agent": getattr(call_data.agent, "name", ""),
         }
         try:
             verdict = await config.get_client().guard(
-                {"input": text},
+                payload,
                 direction="input",
                 protocol=config.protocol,
                 session_id=_resolve_value(config.session_id, call_data.context),
@@ -729,9 +814,18 @@ def trustguard_model_input_filter(config: TrustGuardConfig) -> CallModelInputFil
                 config.block_message, verdict=verdict, info=info
             )
         if decision == "transform" and verdict.transformed_payload is not None:
-            rewritten = _apply_transformed_input(
-                model_data.input, verdict.transformed_payload
-            )
+            try:
+                rewritten = _apply_transformed_input(
+                    model_data.input, payload, verdict.transformed_payload
+                )
+            except ValueError as exc:
+                if config.fail_open:
+                    return model_data
+                raise TrustGuardBlockedError(
+                    config.block_message,
+                    verdict=verdict,
+                    info={**info, "action_taken": "transform_blocked", "error": str(exc)},
+                ) from exc
             return ModelInputData(
                 input=rewritten, instructions=model_data.instructions
             )

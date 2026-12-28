@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -331,6 +332,215 @@ async def test_model_input_filter_transform_rewrites_without_mutating_original()
     assert filtered.instructions == "Help."
     # Original list must not be mutated in place
     assert original_items[0]["content"] == "My email is alex@acme.com"
+
+
+def _conversation() -> list[Any]:
+    return [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "lookup",
+            "arguments": '{"email": "alex@acme.com"}',
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": "alex@acme.com"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Hello"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "input_file", "filename": "a.pdf", "file_data": "BBBB"},
+                {"type": "input_text", "text": "Write to alex@acme.com"},
+            ],
+        },
+    ]
+
+
+def _call_data(items: list[Any]) -> CallModelData[Any]:
+    return CallModelData(
+        model_data=ModelInputData(input=items, instructions="Help."),
+        agent=_make_agent(),
+        context=None,
+    )
+
+
+def _redact(value: Any) -> Any:
+    """Mimic a TrustGuard transform: same shape, every matching string masked."""
+    if isinstance(value, dict):
+        return {k: _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v) for v in value]
+    if isinstance(value, str):
+        return value.replace("alex@acme.com", "[MASKED_EMAIL]")
+    return value
+
+
+class RedactingTrustGuard(FakeAsyncTrustGuard):
+    async def guard(self, payload: dict[str, Any], **kwargs: Any) -> GuardResponse:
+        await super().guard(payload, **kwargs)
+        return GuardResponse(status="transform", transformed_payload=_redact(payload))
+
+
+async def test_input_hooks_evaluate_the_whole_conversation() -> None:
+    fake = FakeAsyncTrustGuard()
+    cfg = TrustGuardConfig(client=fake)
+    items = _conversation()
+
+    await trustguard_model_input_filter(cfg)(_call_data(items))
+    await trustguard_input_guardrail(cfg).run(
+        _make_agent(), items, RunContextWrapper(context=None)
+    )
+
+    expected = _conversation()
+    del expected[4]["content"][1]["image_url"]
+    del expected[4]["content"][2]["file_data"]
+    assert [call["payload"] for call in fake.calls] == [{"input": expected}] * 2
+
+
+async def test_model_input_filter_redacts_every_item_and_part() -> None:
+    items = _conversation()
+    cfg = TrustGuardConfig(client=RedactingTrustGuard())
+
+    filtered = await trustguard_model_input_filter(cfg)(_call_data(items))
+
+    # Everything is redacted, and images and files still reach the model.
+    assert filtered.input == _redact(_conversation())
+    assert filtered.instructions == "Help."
+    assert items == _conversation()
+
+
+async def test_model_input_filter_never_rewrites_structural_fields() -> None:
+    items = _conversation()
+    transformed = _redact(items)
+    del transformed[4]["content"][1]["image_url"]
+    del transformed[4]["content"][2]["file_data"]
+    transformed[3]["call_id"] = "[MASKED]"
+    fake = FakeAsyncTrustGuard(
+        GuardResponse(status="transform", transformed_payload={"input": transformed})
+    )
+
+    filtered = await trustguard_model_input_filter(TrustGuardConfig(client=fake))(
+        _call_data(items)
+    )
+
+    assert filtered.input[3] == {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "[MASKED_EMAIL]",
+    }
+
+
+@pytest.mark.parametrize(
+    "transformed",
+    [{"input": "one string"}, {"input": []}, {"messages": []}, {"input": [{}] * 5}],
+)
+async def test_model_input_filter_blocks_a_transform_it_cannot_apply(
+    transformed: dict[str, Any],
+) -> None:
+    fake = FakeAsyncTrustGuard(
+        GuardResponse(status="transform", transformed_payload=transformed)
+    )
+    call_data = _call_data(_conversation())
+
+    with pytest.raises(TrustGuardBlockedError) as exc_info:
+        await trustguard_model_input_filter(TrustGuardConfig(client=fake))(call_data)
+    assert exc_info.value.info["action_taken"] == "transform_blocked"
+
+    fail_open = TrustGuardConfig(client=fake, fail_open=True)
+    assert await trustguard_model_input_filter(fail_open)(call_data) == (
+        call_data.model_data
+    )
+
+
+async def test_protocol_all_sends_the_whole_conversation_as_text() -> None:
+    fake = FakeAsyncTrustGuard()
+    cfg = TrustGuardConfig(client=fake, protocol="all")
+
+    await trustguard_model_input_filter(cfg)(_call_data(_conversation()))
+
+    assert fake.calls[0]["payload"] == {
+        "input": "\n".join(
+            [
+                "Earlier question",
+                "Earlier answer",
+                json.dumps(_conversation()[2]),
+                json.dumps(_conversation()[3]),
+                "Hello",
+                "Write to alex@acme.com",
+            ]
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {
+            "type": "file_search_call",
+            "id": "fs_1",
+            "results": [{"attributes": {"name": "alex@acme.com"}}],
+        },
+        {
+            "type": "shell_call_output",
+            "call_id": "call_2",
+            "output": [{"stdout": "alex@acme.com", "stderr": ""}],
+        },
+        {
+            "type": "custom_tool_call",
+            "name": "t",
+            "call_id": "c",
+            "input": "alex@acme.com",
+        },
+    ],
+)
+async def test_other_item_types_are_evaluated_and_redacted(item: dict[str, Any]) -> None:
+    items = [{"role": "user", "content": "Hello"}, item]
+    guard = RedactingTrustGuard()
+
+    filtered = await trustguard_model_input_filter(TrustGuardConfig(client=guard))(
+        _call_data(items)
+    )
+    await trustguard_model_input_filter(
+        TrustGuardConfig(client=guard, protocol="all", fail_open=True)
+    )(_call_data(items))
+
+    assert filtered.input == _redact(items)
+    assert "alex@acme.com" in guard.calls[1]["payload"]["input"]
+
+
+@pytest.mark.parametrize(
+    "item_type",
+    [
+        "apply_patch_call_output",
+        "custom_tool_call_output",
+        "local_shell_call_output",
+        "mcp_call",
+        "shell_call_output",
+    ],
+)
+async def test_tool_results_are_sent_as_function_call_output(item_type: str) -> None:
+    guard = RedactingTrustGuard()
+    items = [{"type": item_type, "call_id": "c", "output": "alex@acme.com"}]
+
+    filtered = await trustguard_model_input_filter(TrustGuardConfig(client=guard))(
+        _call_data(items)
+    )
+
+    assert guard.calls[0]["payload"]["input"][0]["type"] == "function_call_output"
+    assert filtered.input == [
+        {"type": item_type, "call_id": "c", "output": "[MASKED_EMAIL]"}
+    ]
+
+
+async def test_single_text_transform_of_unknown_shape_is_blocked() -> None:
+    fake = FakeAsyncTrustGuard(
+        GuardResponse(status="transform", transformed_payload={"output": "x"})
+    )
+    with pytest.raises(TrustGuardBlockedError):
+        await trustguard_model_input_filter(TrustGuardConfig(client=fake))(
+            _call_data([{"role": "user", "content": "Hello"}])
+        )
 
 
 async def test_model_input_filter_block_raises_error() -> None:
