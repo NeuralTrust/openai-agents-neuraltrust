@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   lint:
-    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.2.0
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.3.2
     with:
       language: python
       language_version: "3.12"
@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         language_version: ["3.11", "3.12", "3.13"]
-    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.2.0
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.3.2
     with:
       language: python
       language_version: ${{ matrix.language_version }}
@@ -41,7 +41,7 @@ jobs:
       test_command: uv run pytest -v --tb=short
 
   package:
-    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.2.0
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.3.2
     with:
       language: python
       language_version: "3.12"
