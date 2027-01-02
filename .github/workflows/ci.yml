@@ -1,0 +1,52 @@
+# CI for pull requests and pushes to main.
+# Uses NeuralTrust/workflows-oss reusable jobs, pinned to a release tag.
+
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.0.0
+    with:
+      language: python
+      language_version: "3.12"
+      test_enabled: false
+      uv_sync_args: --all-groups
+      lint_command: uv run ruff check .
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        language_version: ["3.11", "3.12", "3.13"]
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.0.0
+    with:
+      language: python
+      language_version: ${{ matrix.language_version }}
+      lint_enabled: false
+      uv_sync_args: --all-groups
+      test_command: uv run pytest -v --tb=short
+
+  package:
+    uses: NeuralTrust/workflows-oss/.github/workflows/tests.yml@v1.0.0
+    with:
+      language: python
+      language_version: "3.12"
+      lint_enabled: false
+      uv_sync_args: --all-groups
+      test_command: |
+        uv build
+        uvx --from twine==7.0.0 twine check --strict dist/*

@@ -1,5 +1,19 @@
+# The workflows fix their actions to a commit. This opens one pull request a week
+# with the new releases, so the fixed versions don't fall behind.
 version: 2
+
 updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "ci"
+
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
